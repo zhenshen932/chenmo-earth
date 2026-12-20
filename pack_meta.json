@@ -1,0 +1,11 @@
+{
+  "package_name": "com.chenmo.tangping",
+  "cert_sha256_prefix": "8bcbd45f7ba6de98",
+  "cert_sha256_check": "9295e1b42a035e596951fabbe8fa57f4ea3e141bbfee1fb91593048d54a318f4",
+  "entries_total": 570,
+  "vault_entries": [
+    "vault/gameLevData.json",
+    "vault/trollLevData.json"
+  ],
+  "pak_bytes": 77055288
+}

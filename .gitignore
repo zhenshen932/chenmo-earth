@@ -1,0 +1,7 @@
+*.jks
+*.pem
+keystore_base64.txt
+orig_apk/
+.gradle/
+build/
+app/build/
