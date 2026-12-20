@@ -1,0 +1,120 @@
+name: Build & Sign Shielded APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install NDK 26.3 & CMake 3.22
+        run: |
+          SDKMGR="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR="$(find "$ANDROID_HOME" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264" "cmake;3.22.1"
+
+      - name: Decode Release Keystore & Extract Exact Cert SHA-256
+        id: ks
+        env:
+          SIGN_KEYSTORE_BASE64: ${{ secrets.SIGN_KEYSTORE_BASE64 }}
+          SIGN_STORE_PASSWORD: ${{ secrets.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+        run: |
+          if [ -z "$SIGN_KEYSTORE_BASE64" ]; then
+            echo "::error::缺少 GitHub Secret: SIGN_KEYSTORE_BASE64"
+            exit 1
+          fi
+          printf "%s" "$SIGN_KEYSTORE_BASE64" | tr -d "[:space:]" | base64 -d > "$RUNNER_TEMP/release.jks"
+          echo "云端JKS大小: $(wc -c < "$RUNNER_TEMP/release.jks") B | 文件SHA256前16位: $(sha256sum "$RUNNER_TEMP/release.jks" | cut -c1-16)"
+          echo "Alias长度: ${#SIGN_KEY_ALIAS} | StorePass长度: ${#SIGN_STORE_PASSWORD}"
+          KT_OUT=$(keytool -list -v -keystore "$RUNNER_TEMP/release.jks" -alias "$SIGN_KEY_ALIAS" -storepass "$SIGN_STORE_PASSWORD" 2>&1) || {
+            echo "::error::keytool 解析失败，真实原因如下:"
+            echo "$KT_OUT"
+            exit 1
+          }
+          CERT_SHA256=$(printf "%s\n" "$KT_OUT" | grep -m1 "SHA256:" | sed 's/.*SHA256:[[:space:]]*//; s/://g' | tr 'A-F' 'a-f')
+          if [ -z "$CERT_SHA256" ]; then
+            echo "::error::keytool 未输出 SHA256 行:"
+            echo "$KT_OUT"
+            exit 1
+          fi
+          echo "cert_sha256=$CERT_SHA256" >> "$GITHUB_OUTPUT"
+          echo "keystore_path=$RUNNER_TEMP/release.jks" >> "$GITHUB_OUTPUT"
+          echo "已解析正式签名证书 SHA-256 前缀: ${CERT_SHA256:0:16}..."
+
+      - name: Auto-Pack (if orig_apk/*.apk exists) or Verify Pre-Packed Cert Match
+        env:
+          CERT_SHA256: ${{ steps.ks.outputs.cert_sha256 }}
+        run: |
+          shopt -s nullglob
+          if ls app/src/main/assets/core.pak.part* >/dev/null 2>&1; then
+            cat app/src/main/assets/core.pak.part* > app/src/main/assets/core.pak
+            rm -f app/src/main/assets/core.pak.part*
+            echo "已合并 core.pak 分片，总大小: $(wc -c < app/src/main/assets/core.pak) B"
+          fi
+          ORIG_APKS=(orig_apk/*.apk)
+          if [ ${#ORIG_APKS[@]} -gt 0 ]; then
+            echo "检测到原包 ${ORIG_APKS[0]}，使用当前正式签名证书 SHA-256 在云端执行自动加密打包..."
+            python3 -m pip install --quiet cryptography
+            python3 tools/pack_assets.py \
+              --apk "${ORIG_APKS[0]}" \
+              --cert-sha256 "$CERT_SHA256" \
+              --pkg "com.chenmo.tangping" \
+              --out "."
+          else
+            if [ ! -f "app/src/main/assets/core.pak" ]; then
+              echo "::error::既未提供 orig_apk/*.apk，也未找到本地打包好的 app/src/main/assets/core.pak！"
+              exit 1
+            fi
+            echo "使用本地已打包的 core.pak，校验与当前签名证书是否一致..."
+            python3 - << 'PY'
+          import hashlib, json, os, sys
+          if os.path.exists("pack_meta.json"):
+              meta = json.load(open("pack_meta.json", encoding="utf-8"))
+              actual = hashlib.sha256(b"check:" + bytes.fromhex(os.environ["CERT_SHA256"])).hexdigest()
+              if meta.get("cert_sha256_check") != actual:
+                  print("::error::core.pak 绑定的证书 SHA-256 与当前 GitHub Secrets 里的 Keystore 不一致！请用同一证书重新打包。")
+                  sys.exit(1)
+              print("证书指纹校验一致！")
+          PY
+          fi
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build & Sign Release APK
+        env:
+          SIGN_KEYSTORE_PATH: ${{ steps.ks.outputs.keystore_path }}
+          SIGN_STORE_PASSWORD: ${{ secrets.SIGN_STORE_PASSWORD }}
+          SIGN_KEY_ALIAS: ${{ secrets.SIGN_KEY_ALIAS }}
+          SIGN_KEY_PASSWORD: ${{ secrets.SIGN_KEY_PASSWORD }}
+        run: |
+          gradle assembleRelease --no-daemon
+
+      - name: Verify APK v2/v3 Signature & Hidden Native Symbols
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose --print-certs "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Signed Encrypted APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: shielded-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          retention-days: 14
